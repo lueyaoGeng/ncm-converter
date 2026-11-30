@@ -1,0 +1,64 @@
+name: Stage verified DJ Workbench release assets
+
+on:
+  push:
+    branches: [publish-v1.2.0]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: '46405942127'
+      RELEASE_ID: '463244233'
+      SOURCE_SHA: '46d4022d0f122effc76c9e6a9234637a85b47859'
+      WINDOWS_SHA256: '08097196fb8fc7858b3d5d502084ed49cc663507bde07309ebc0c4ece4adfc52'
+    steps:
+      - name: Transfer the verified Mac bundles to the draft release
+        shell: bash
+        run: |
+          set -euo pipefail
+          job_sha=$(gh run view "$RUN_ID" --json headSha,conclusion --jq 'select(.conclusion=="success") | .headSha')
+          test "$job_sha" = "$SOURCE_SHA"
+          download_dir=$(mktemp -d)
+          cd "$download_dir"
+          gh run download "$RUN_ID" --name dj-workbench-macos-arm64
+          gh run download "$RUN_ID" --name dj-workbench-macos-x86_64
+          win_hash=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq 'select(.draft and .tag_name=="v1.2.0") | .assets[] | select(.name=="DJWorkbench.exe" and .state=="uploaded") | .digest')
+          test "$win_hash" = "sha256:$WINDOWS_SHA256"
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import plistlib
+          import struct
+          import zipfile
+
+          checks = [f'{os.environ["WINDOWS_SHA256"]}  DJWorkbench.exe']
+          for arch, cpu in [('arm64', 0x0100000c), ('x86_64', 0x01000007)]:
+              asset = Path(f'DJWorkbench-macos-{arch}.zip')
+              root = 'DJ工作台.app/Contents/'
+              with zipfile.ZipFile(asset) as bundle:
+                  assert bundle.testzip() is None, asset
+                  info = plistlib.loads(bundle.read(root + 'Info.plist'))
+                  assert info['CFBundleDisplayName'] == 'DJ工作台'
+                  assert info['CFBundleShortVersionString'] == '1.2.0'
+                  with bundle.open(root + 'MacOS/' + info['CFBundleExecutable']) as executable:
+                      magic, actual_cpu = struct.unpack('<II', executable.read(8))
+                  assert magic == 0xfeedfacf and actual_cpu == cpu, asset
+                  assert root + '_CodeSignature/CodeResources' in bundle.namelist()
+                  for runtime in ('ffmpeg', 'node'):
+                      assert any(name.endswith(f'/vendor/{runtime}') for name in bundle.namelist()), runtime
+              with asset.open('rb') as stream:
+                  checks.append(f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {asset.name}')
+              print(f'Checked {asset.name} ({asset.stat().st_size} bytes)', flush=True)
+          Path('SHA256SUMS.txt').write_text('\n'.join(checks) + '\n', encoding='ascii')
+          PY
+          gh release upload v1.2.0 DJWorkbench-macos-arm64.zip DJWorkbench-macos-x86_64.zip SHA256SUMS.txt
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets | map({name,size,state,digest})'
