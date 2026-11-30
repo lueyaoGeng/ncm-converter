@@ -43,10 +43,13 @@ jobs:
           checks = [f'{os.environ["WINDOWS_SHA256"]}  DJWorkbench.exe']
           for arch, cpu in [('arm64', 0x0100000c), ('x86_64', 0x01000007)]:
               asset = Path(f'DJWorkbench-macos-{arch}.zip')
-              root = 'DJ工作台.app/Contents/'
               with zipfile.ZipFile(asset) as bundle:
                   assert bundle.testzip() is None, asset
-                  info = plistlib.loads(bundle.read(root + 'Info.plist'))
+                  plists = [name for name in bundle.namelist()
+                            if name.count('/') == 2 and name.endswith('.app/Contents/Info.plist')]
+                  assert len(plists) == 1, plists
+                  root = plists[0][:-len('Info.plist')]
+                  info = plistlib.loads(bundle.read(plists[0]))
                   assert info['CFBundleDisplayName'] == 'DJ工作台'
                   assert info['CFBundleShortVersionString'] == '1.2.0'
                   with bundle.open(root + 'MacOS/' + info['CFBundleExecutable']) as executable:
