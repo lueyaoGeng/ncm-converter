@@ -38,7 +38,7 @@ jobs:
           sudo installer -pkg "$pkg" -target /
           /Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13 -m venv .venv
           .venv/bin/python -c 'import platform; print(platform.machine())'
-          .venv/bin/python -m pip install --only-binary=:all: -r build-requirements.txt
+          .venv/bin/python -m pip install --only-binary=:all: --no-binary=pyaes -r build-requirements.txt
 
       - name: Prepare FFmpeg and Node.js
         shell: bash
