@@ -85,7 +85,8 @@ class QQTests(unittest.TestCase):
 
     def test_mp3_legacy_extension(self):
         mp3=self.root/'plain.mp3'
-        subprocess.run([c.ffmpeg_path(),'-v','error','-y','-i',str(self.flac),str(mp3)],check=True)
+        subprocess.run([c.ffmpeg_path(), '-v', 'error', '-y', '-i', str(self.flac),
+                        '-map', '0:a:0', '-vn', str(mp3)], check=True)
         data=mp3.read_bytes();encrypted=QMCv1.new(qq.LEGACY_MASK);encrypted.write(data)
         source=self.root/'song.qmc3';encrypted.save(source)
         work=self.root/'mp3-work';work.mkdir()
@@ -94,7 +95,8 @@ class QQTests(unittest.TestCase):
 
     def test_mgg_ogg_container(self):
         ogg=self.root/'plain.ogg'
-        subprocess.run([c.ffmpeg_path(),'-v','error','-y','-i',str(self.flac),'-c:a','libvorbis',str(ogg)],check=True)
+        subprocess.run([c.ffmpeg_path(), '-v', 'error', '-y', '-i', str(self.flac),
+                        '-map', '0:a:0', '-vn', '-c:a', 'libvorbis', str(ogg)], check=True)
         data=ogg.read_bytes();encrypted=QMCv2.new('mask');encrypted.write(data)
         source=self.root/'song.mgg1';encrypted.save(qq.CORE_KEY,source)
         work=self.root/'ogg-work';work.mkdir()
