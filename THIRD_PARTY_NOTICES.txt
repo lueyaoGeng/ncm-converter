@@ -1,24 +1,26 @@
-NCM Converter 1.1.0
+DJ Workbench (DJ工作台)
 Application license: GNU GPL version 3 or later. See LICENSE.
-Application source: https://github.com/lueyaoGeng/ncm-converter/tree/v1.1.0
-Corresponding sources: https://github.com/lueyaoGeng/ncm-converter/releases/tag/v1.1.0
+Application source: https://github.com/lueyaoGeng/ncm-converter
 License texts are in licenses/ and are included in the app bundle.
 
-FFmpeg 7.1.5 — GNU GPL version 3 or later for this build.
-The executable invokes FFmpeg as a separate process.
-Source: https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz
-Build configuration and exact archive hashes are in build-ffmpeg.sh and
-ffmpeg-source-sha256.txt. For the macOS build, the script refreshes
-the GNU host detection scripts in LAME and libvorbis from libogg.
-It also removes a legacy linker flag from libvorbis configure.
-The FFmpeg build statically includes these libraries:
+Windows FFmpeg 7.1 essentials build by Gyan — GNU GPL version 3 or later.
+Provided by the imageio-ffmpeg Windows wheel and invoked as a separate process.
+Build source: https://www.gyan.dev/ffmpeg/builds/
+FFmpeg source: https://github.com/FFmpeg/FFmpeg/tree/n7.1
 
+macOS FFmpeg 7.1.5 — GNU GPL version 3 or later.
+Built using build-ffmpeg.sh and the sources listed in ffmpeg-source-sha256.txt.
+Source: https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz
+The build updates GNU host detection in LAME and libvorbis from libogg
+and removes an older Apple linker flag from libvorbis configure.
 LAME 3.100 — GNU LGPL.
 Source: https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz
 libogg 1.3.6 — Xiph.Org BSD-style license.
 Source: https://downloads.xiph.org/releases/ogg/libogg-1.3.6.tar.gz
 libvorbis 1.3.7 — Xiph.Org BSD-style license.
 Source: https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.gz
+libopus 1.5.2 — Xiph.Org BSD-style license.
+Source: https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz
 
 Mutagen 1.48.1 — GNU GPL version 2 or later.
 Source: https://pypi.org/project/mutagen/1.48.1/#files
@@ -29,9 +31,33 @@ Source: https://pypi.org/project/pycryptodome/4.5.0/#files
 CPython — Python Software Foundation License and bundled notices.
 macOS 3.13.17: https://www.python.org/downloads/release/python-31317/
 Windows 3.11.9: https://www.python.org/downloads/release/python-3119/
-Tcl/Tk — BSD-style license. macOS 8.6.18 and Windows 8.6.12.
-Source: https://www.tcl.tk/software/tcltk/download.html
+Qt, PySide6 Essentials and Shiboken6 — GNU GPL version 3.
+See LICENSE for the GPL license text.
+Windows 6.11.3: https://github.com/qt/qtbase/tree/v6.11.3
+macOS 6.9.3: https://github.com/qt/qtbase/tree/v6.9.3
+Qt for Python: https://code.qt.io/cgit/pyside/pyside-setup.git/
 OpenSSL 3.5.9 (macOS Python runtime) — Apache License 2.0.
 Source: https://github.com/openssl/openssl/tree/openssl-3.5.9
 PyInstaller 6.22.3 — GNU GPL version 2 or later with bootloader exception.
 Source: https://pypi.org/project/pyinstaller/6.22.3/#files
+
+yt-dlp 2026.11.23 — see bundled license notices (Python package source).
+Source: https://github.com/yt-dlp/yt-dlp
+yt-dlp-ejs 0.8.0 — Unlicense.
+Source: https://github.com/yt-dlp/ejs
+Node.js — MIT and third-party notices.
+Windows 24.15.0 (licenses/node.txt): https://github.com/nodejs/node/tree/v24.15.0
+macOS 22.22.0 (licenses/node-22.txt): https://github.com/nodejs/node/tree/v22.22.0
+curl-cffi 0.17.0 — MIT and bundled libcurl dependencies.
+Source: https://github.com/lexiforest/curl_cffi
+Additional dependency license texts are included in licenses/.
+
+LibTakiyasha 2.1.1.post1 — MIT, Copyright (c) 2023 nukemiko.
+Source: https://github.com/nukemiko/libtakiyasha
+Package: https://pypi.org/project/libtakiyasha/2.1.1.post1/
+pyaes 1.6.1 — MIT, Copyright (c) 2014 Richard Moore.
+Source: https://github.com/ricmoo/pyaes
+Public QMC format constants and independent compatibility vectors:
+bczhc/qmc-dec and its qmc2-rust component — MIT / Apache-2.0.
+Sources: https://github.com/bczhc/qmc-dec
+See licenses/qq-reference.txt and licenses/qmc2-rust.txt.

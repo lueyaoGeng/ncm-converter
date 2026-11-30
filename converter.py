@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Local NCM conversion. Container layout reference: taurusxin/ncmdump.
-No network access; source files are never modified.
+"""Audio conversion and online audio extraction.
+NCM container layout reference: taurusxin/ncmdump. Source files are never modified.
 """
 from __future__ import annotations
 import argparse
@@ -15,23 +15,28 @@ import shutil
 import struct
 import subprocess
 import tempfile
-import threading
-import queue
 import sys
 
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 from PIL import Image
-from mutagen import File as AudioFile
+from mutagen import File as AudioFile, MutagenError
 from mutagen.wave import WAVE
 from mutagen.aiff import AIFF
 from mutagen.mp3 import MP3
 from mutagen.flac import FLAC, Picture
 from mutagen.oggvorbis import OggVorbis
+from mutagen.oggopus import OggOpus
 from mutagen.mp4 import MP4, MP4Cover
-from mutagen.id3 import TIT2, TPE1, TALB, APIC
+from mutagen.id3 import TIT2, TPE1, TALB, APIC, TRCK, TCON, TPUB
+from qq_audio import QQ_SUFFIXES, is_qq_file
 
-FORMATS = ('WAV', 'FLAC', 'MP3', 'OGG', 'M4A', 'AIFF', '原格式')
+APP_NAME = 'DJ工作台'
+APP_VERSION = '1.2.0'
+FORMATS = ('WAV', 'FLAC', 'MP3', 'OGG', 'M4A', 'AIFF', 'OPUS', '原格式')
+VIDEO_CONTAINERS = {'.webm', '.mp4', '.mov', '.mkv', '.avi', '.m4v'}
+INPUT_SUFFIXES = {'.ncm', '.mp3', '.flac', '.wav', '.aiff', '.aif', '.ogg', '.opus', '.m4a', '.aac'} | VIDEO_CONTAINERS
+INPUT_SUFFIXES |= QQ_SUFFIXES
 RATE_VALUES = ('与源一致', '8000', '11025', '12000', '16000', '22050', '24000', '32000', '44100', '48000', '88200', '96000')
 APP_DIR = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
 RESOURCE_DIR = Path(getattr(sys, '_MEIPASS', APP_DIR))
@@ -125,53 +130,52 @@ def unpack_ncm(path, folder):
             raise ValueError('NCM 中的音频不是受支持的 FLAC 或 MP3')
         return payload, original_format, meta, cover, mime
 
-def riff_chunk(key, data):
-    return key + struct.pack('<I', len(data)) + data + (b'\0' if len(data) & 1 else b'')
-
-def write_tags(path, title, artists, album, cover, mime):
+def write_tags(path, title, artists, album, cover, mime, extra=None):
+    extra = extra or {}
     fmt = path.suffix.lower()
-    if fmt in ('.wav', '.mp3', '.aiff'):
-        cls = {'.wav': WAVE, '.mp3': MP3, '.aiff': AIFF}[fmt]
+    if fmt in ('.wav', '.mp3', '.aiff', '.aif'):
+        cls = {'.wav': WAVE, '.mp3': MP3, '.aiff': AIFF, '.aif': AIFF}[fmt]
         a = cls(path)
         if a.tags is None:
             a.add_tags()
-        for name in ('TIT2', 'TPE1', 'TALB', 'APIC'):
+        for name in ('TIT2', 'TPE1', 'TALB', 'APIC', 'TRCK', 'TCON', 'TPUB'):
             a.tags.delall(name)
         if title: a.tags.add(TIT2(encoding=1, text=[title]))
         if artists: a.tags.add(TPE1(encoding=1, text=['/'.join(artists)]))
         if album: a.tags.add(TALB(encoding=1, text=[album]))
         if cover: a.tags.add(APIC(encoding=1, type=3, mime=mime, desc='Front cover', data=cover))
+        for key, cls in [("tracknumber", TRCK), ("genre", TCON), ("label", TPUB)]:
+            if extra.get(key): a.tags.add(cls(encoding=1, text=[str(extra[key])]))
         a.save(v2_version=3)
-        if fmt == '.wav':
-            # Explorer's WAV reader expects a trailing INFO list, as written by Mp3tag.
-            fields = [(b'INAM', title), (b'IART', '; '.join(artists)), (b'IPRD', album)]
-            info = b'INFO' + b''.join(riff_chunk(k, v.encode('utf-8') + b'\0') for k, v in fields if v)
-            extra = riff_chunk(b'LIST', info)
-            with path.open('r+b') as f:
-                f.seek(0, 2)
-                f.write(extra)
-                end = f.tell()
-                if end - 8 > 0xFFFFFFFF:
-                    raise ValueError('WAV 超出标准 RIFF 4GB 限制')
-                f.seek(4)
-                f.write(struct.pack('<I', end - 8))
     elif fmt == '.flac':
         a = FLAC(path)
         for k, v in [('title', [title]), ('artist', artists), ('album', [album])]:
             if any(v): a[k] = v
         a.clear_pictures()
         if cover: a.add_picture(picture(cover, mime))
+        for key in ("tracknumber", "genre", "label"):
+            if extra.get(key): a[key] = [str(extra[key])]
         a.save()
-    elif fmt == '.ogg':
-        a = OggVorbis(path)
+    elif fmt in ('.ogg', '.opus'):
+        a = AudioFile(path)
         for k, v in [('title', [title]), ('artist', artists), ('album', [album])]:
             if any(v): a[k] = v
         if cover: a['metadata_block_picture'] = [base64.b64encode(picture(cover, mime).write()).decode('ascii')]
+        for key in ("tracknumber", "genre", "label"):
+            if extra.get(key): a[key] = [str(extra[key])]
         a.save()
     elif fmt == '.m4a':
         a = MP4(path)
         for k, v in [('\xa9nam', [title]), ('\xa9ART', artists), ('\xa9alb', [album])]:
             if any(v): a[k] = v
+        if extra.get('tracknumber'):
+            track = str(extra['tracknumber'])
+            if re.fullmatch(r'\d+(?:/\d+)?', track):
+                parts = track.split('/')
+                a['trkn'] = [(int(parts[0]), int(parts[1]) if len(parts)>1 else 0)]
+            a['----:com.apple.iTunes:TRACKNUMBER'] = [track.encode('utf-8')]
+        if extra.get('genre'): a['\xa9gen'] = [str(extra['genre'])]
+        if extra.get('label'): a['----:com.apple.iTunes:LABEL'] = [str(extra['label']).encode()]
         if cover: a['covr'] = [MP4Cover(cover, imageformat=MP4Cover.FORMAT_PNG if mime == 'image/png' else MP4Cover.FORMAT_JPEG)]
         a.save()
 
@@ -182,16 +186,66 @@ def picture(data, mime):
         p.width, p.height, p.depth = im.width, im.height, len(im.getbands()) * 8
     return p
 
+def probe_audio(path):
+    try:
+        return AudioFile(path)
+    except (MutagenError, ValueError, EOFError):
+        # A streamed AAC payload can have an .m4a name before FFmpeg remuxes it.
+        return None
+
+
 def read_tags(path):
-    a = AudioFile(path)
-    fmt = path.suffix.lower()
-    if fmt in ('.wav', '.mp3', '.aiff'):
+    a = probe_audio(path)
+    if a is None:
+        return [], [], [], []
+    if isinstance(a, (WAVE, MP3, AIFF)):
         def val(k): return list(a.tags[k].text) if a.tags and k in a.tags else []
         return val('TIT2'), val('TPE1'), val('TALB'), [p.data for p in a.tags.getall('APIC')] if a.tags else []
-    if fmt == '.m4a':
+    if isinstance(a, MP4):
         return a.get('\xa9nam', []), a.get('\xa9ART', []), a.get('\xa9alb', []), [bytes(x) for x in a.get('covr', [])]
-    pics = [x.data for x in a.pictures] if fmt == '.flac' else [Picture(base64.b64decode(x)).data for x in a.get('metadata_block_picture', [])]
+    pics = [x.data for x in a.pictures] if isinstance(a, FLAC) else [Picture(base64.b64decode(x)).data for x in a.get('metadata_block_picture', [])]
     return a.get('title', []), a.get('artist', []), a.get('album', []), pics
+
+
+def read_extra(path):
+    a = probe_audio(path)
+    extra = {}
+    if a is None:
+        return extra
+    if isinstance(a, (WAVE, MP3, AIFF)):
+        for key, tag in [('tracknumber', 'TRCK'), ('genre', 'TCON'), ('label', 'TPUB')]:
+            if a.tags and tag in a.tags:
+                extra[key] = str(a.tags[tag])
+    elif isinstance(a, MP4):
+        if a.get('trkn'):
+            number, total = a['trkn'][0]
+            extra['tracknumber'] = f'{number}/{total}' if total else str(number)
+        for key, tag in [('tracknumber', 'TRACKNUMBER'), ('label', 'LABEL')]:
+            if a.get('----:com.apple.iTunes:' + tag):
+                extra[key] = bytes(a['----:com.apple.iTunes:' + tag][0]).decode('utf-8', 'replace')
+        if a.get('\xa9gen'):
+            extra['genre'] = a['\xa9gen'][0]
+    else:
+        for key in ('tracknumber', 'genre', 'label'):
+            if a.get(key):
+                extra[key] = a[key][0]
+        if not extra.get('label') and a.get('organization'):
+            extra['label'] = a['organization'][0]
+        if not extra.get('label') and a.get('publisher'):
+            extra['label'] = a['publisher'][0]
+        total = a.get('tracktotal') or a.get('totaltracks')
+        if total and extra.get('tracknumber') and '/' not in str(extra['tracknumber']):
+            extra['tracknumber'] = str(extra['tracknumber']) + '/' + str(total[0])
+    return extra
+
+
+def normalize_cover(data):
+    with Image.open(io.BytesIO(data)) as im:
+        if im.format in ('JPEG', 'PNG'):
+            return data, Image.MIME[im.format]
+        output = io.BytesIO()
+        im.convert('RGB').save(output, 'JPEG', quality=95)
+        return output.getvalue(), 'image/jpeg'
 
 def safe_name(name):
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip(' .')[:150]
@@ -218,34 +272,124 @@ def publish_file(staged, target):
             raise
 
 
-def convert(source, outdir, fmt='WAV', bitrate=320, rate=0, depth=24):
+def publish_bundle(audio, outdir, sidecars):
+    """Publish sidecars first and audio last; never replace an existing file."""
+    count = 0
+    while True:
+        stem = audio.stem + (f' ({count})' if count else '')
+        target = outdir / (stem + audio.suffix)
+        created = []
+        try:
+            # Keep staging originals available if a concurrent task claims a name.
+            for suffix, source in sidecars.items():
+                destination = Path(str(target) + suffix)
+                with source.open('rb') as input_file, destination.open('xb') as output:
+                    created.append(destination)
+                    shutil.copyfileobj(input_file, output)
+            publish_file(audio, target)
+            return target
+        except FileExistsError:
+            for path in created:
+                path.unlink(missing_ok=True)
+            count += 1
+        except Exception:
+            for path in created:
+                path.unlink(missing_ok=True)
+            raise
+
+
+def convert(source, outdir, fmt='WAV', bitrate=320, rate=0, depth=24, *, metadata=None, qq_keys=None, progress=None, cancel=None):
     source, outdir = Path(source).expanduser(), Path(outdir).expanduser()
     if fmt not in FORMATS: raise ValueError('未知输出格式')
     outdir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.ncm-', dir=outdir) as tmp:
         work = Path(tmp)
-        audio, original, meta, cover, mime = unpack_ncm(source, work)
+        extra = {}
+        warnings = []
+        if metadata is not None:
+            audio, original = source, metadata.get('native_ext') or source.suffix.lstrip('.').lower()
+            meta = {'musicName': metadata['title'], 'artist': [[x] for x in metadata['artists']], 'album': metadata.get('album')}
+            extra = metadata.get('extra') or {}
+            cover, mime = metadata.get('cover'), metadata.get('mime')
+        elif source.suffix.lower() == '.ncm':
+            audio, original, meta, cover, mime = unpack_ncm(source, work)
+            extra = read_extra(audio)
+            for key, value in [('tracknumber', meta.get('trackNumber') or meta.get('track')),
+                               ('genre', meta.get('genre')), ('label', meta.get('publisher'))]:
+                if value: extra[key] = str(value)
+        else:
+            audio=source
+            if is_qq_file(source):
+                from qq_audio import decode_qq
+                decoded=decode_qq(source,work,key_file=qq_keys,progress=progress,cancel=cancel)
+                audio = decoded.path
+                warnings.extend(decoded.warnings)
+            original = audio.suffix.lstrip('.').lower()
+            t, ar, al, pics = read_tags(audio)
+            meta = {'musicName': t[0] if t else source.stem, 'artist': [[x] for x in ar], 'album': al[0] if al else ''}
+            cover = pics[0] if pics else None
+            mime = None
+            if cover:
+                cover, mime = normalize_cover(cover)
+            extra = read_extra(audio)
+        needs_remux = audio.suffix.lower() in VIDEO_CONTAINERS | {'.aac'}
+        if fmt == '原格式' and needs_remux:
+            codec = str((metadata or {}).get('acodec') or '')
+            if not codec:
+                probe = subprocess.run([ffmpeg_path(), '-hide_banner', '-i', str(audio)], capture_output=True,
+                                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                match = re.search(r'Audio: (\w+)', probe.stderr.decode('utf-8', 'replace'))
+                codec = match.group(1) if match else ''
+            original = ('opus' if 'opus' in codec else 'ogg' if 'vorbis' in codec else 'mp3' if codec.startswith('mp3')
+                        else 'flac' if codec == 'flac' else 'wav' if codec.startswith('pcm_') else 'm4a')
         title = str(meta.get('musicName') or source.stem)
         artists = [str(x[0]) for x in meta.get('artist', []) if x and x[0]]
         album = str(meta.get('album') or '')
         suffix = original if fmt == '原格式' else fmt.lower()
         name = safe_name(('; '.join(artists) + ' - ' if artists else '') + title)
         staged = work / ('output.' + suffix)
-        if fmt == '原格式':
+        if fmt == '原格式' and not needs_remux and metadata is None:
+            if is_qq_file(source):
+                if progress:
+                    progress('正在检查解码后的音频')
+                checked = subprocess.run([ffmpeg_path(), '-v', 'error', '-xerror', '-nostdin', '-i', str(audio),
+                                          '-map', '0:a:0', '-f', 'null', '-'], capture_output=True,
+                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                if checked.returncode:
+                    raise ValueError('解码后的音频无法完整播放，请检查源文件是否损坏')
             shutil.copyfile(audio, staged)
         else:
-            encoders = {'WAV': ['-c:a', f'pcm_s{depth}le'], 'AIFF': ['-c:a', f'pcm_s{depth}be'], 'FLAC': ['-c:a', 'flac'], 'MP3': ['-c:a', 'libmp3lame', '-b:a', f'{bitrate}k'], 'OGG': ['-c:a', 'libvorbis', '-q:a', '6'], 'M4A': ['-c:a', 'aac', '-b:a', f'{bitrate}k']}
-            cmd = [ffmpeg_path(), '-v', 'error', '-nostdin', '-y', '-i', str(audio), '-map', '0:a:0', '-map_metadata', '-1', '-vn']
-            if rate: cmd += ['-ar', str(rate)]
-            cmd += encoders[fmt] + [str(staged)]
-            proc = subprocess.run(
-                cmd, stdin=subprocess.DEVNULL, capture_output=True,
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-            )
+            encoders = {'WAV': ['-c:a', f'pcm_s{depth}le'], 'AIFF': ['-c:a', f'pcm_s{depth}be'], 'FLAC': ['-c:a', 'flac'], 'MP3': ['-c:a', 'libmp3lame', '-b:a', f'{bitrate}k'], 'OGG': ['-c:a', 'libvorbis', '-q:a', '6'], 'M4A': ['-c:a', 'aac', '-b:a', f'{bitrate}k'], 'OPUS': ['-c:a', 'libopus', '-b:a', f'{bitrate}k'], '原格式': ['-c:a', 'copy']}
+            cmd = [ffmpeg_path(), '-v', 'error', '-nostdin', '-y']
+            if is_qq_file(source):
+                cmd.append('-xerror')
+            cmd += ['-i', str(audio), '-map', '0:a:0', '-map_metadata', '-1', '-vn']
+            if fmt == 'OPUS': cmd += ['-ar', '48000']
+            elif rate and fmt != '原格式': cmd += ['-ar', str(rate)]
+            if fmt == 'WAV':
+                # Let FFmpeg write one RIFF INFO list for Windows property readers.
+                for key, value in [('title', title), ('artist', '; '.join(artists)), ('album', album), ('track', extra.get('tracknumber')), ('genre', extra.get('genre'))]:
+                    if value:
+                        cmd.extend(['-metadata', f'{key}={value}'])
+            def encode(args):
+                return subprocess.run(
+                    [*cmd, *args, str(staged)], stdin=subprocess.DEVNULL, capture_output=True,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                )
+
+            proc = encode(encoders[fmt])
+            if fmt == 'OPUS' and proc.returncode:
+                # libopus caps bitrate by the number of channels in the input.
+                limit = re.search(rb'\[libopus [^\]]+\] The bit rate \d+ bps is unsupported\. '
+                                  rb'Please choose a value between \d+ and (\d+)', proc.stderr)
+                if limit and int(limit[1]) < bitrate * 1000:
+                    maximum = int(limit[1])
+                    proc = encode(['-c:a', 'libopus', '-b:a', str(maximum)])
+                    warnings.append(f'Opus 已使用该音轨支持的最高编码码率 {maximum // 1000} kbps')
             if proc.returncode: raise RuntimeError(proc.stderr.decode('utf-8', 'replace')[-2000:])
-        write_tags(staged, title, artists, album, cover, mime)
+        write_tags(staged, title, artists, album, cover, mime, extra)
         t, ar, al, pics = read_tags(staged)
-        expected_artists = ['/'.join(artists)] if suffix in ('wav', 'mp3', 'aiff') else artists
+        expected_artists = ['/'.join(artists)] if suffix in ('wav', 'mp3', 'aiff', 'aif') else artists
         if t != [title]:
             raise ValueError('标题回读失败')
         if artists and ar != expected_artists:
@@ -254,10 +398,13 @@ def convert(source, outdir, fmt='WAV', bitrate=320, rate=0, depth=24):
             raise ValueError('专辑回读失败')
         if cover and cover not in pics:
             raise ValueError('封面回读失败')
-        warnings = []
-        if not cover: warnings.append('源 NCM 未包含封面')
-        if not artists: warnings.append('源 NCM 未包含艺术家')
-        if not album: warnings.append('源 NCM 未包含专辑')
+        reread = read_extra(staged)
+        for key in ('tracknumber', 'genre', 'label'):
+            if extra.get(key) and str(extra[key]) != str(reread.get(key)):
+                raise ValueError(f'歌曲信息回读失败：{key}')
+        if not cover: warnings.append('源音频未提供封面')
+        if not artists: warnings.append('源音频未提供艺术家')
+        if not album: warnings.append('源音频未提供专辑')
         # The staging directory is on the output drive. Publish the complete file
         # in one operation and use a new name if another conversion got there first.
         count = 0
@@ -271,177 +418,259 @@ def convert(source, outdir, fmt='WAV', bitrate=320, rate=0, depth=24):
                 count += 1
         return {'output': str(target.resolve()), 'warnings': warnings}
 
-def gui():
-    import tkinter as tk
-    from tkinter import ttk, filedialog, messagebox
-    root = tk.Tk()
-    root.title('NCM 转换器 · 保留封面与歌曲信息')
-    root.geometry('1040x720')
-    root.minsize(880, 600)
-    style = ttk.Style(root)
-    style.theme_use('clam')
-    font = 'PingFang SC' if ON_MAC else 'Microsoft YaHei UI'
-    style.configure('.', font=(font, 10))
-    style.configure('Treeview', rowheight=29)
-    outer = ttk.Frame(root, padding=18); outer.pack(fill='both', expand=True)
-    ttk.Label(outer, text='NCM 音乐转换', font=(font, 21, 'bold')).pack(anchor='w')
-    ttk.Label(outer, text='保留封面、标题、艺术家和专辑 · 本地处理 · 原文件不变').pack(anchor='w', pady=(4,14))
-    toolbar = ttk.Frame(outer); toolbar.pack(fill='x', pady=(0,10))
-    files = {}; busy = False; stop = threading.Event(); events = queue.Queue()
-    def add(paths):
-        if busy: return
-        for path in paths:
-            p = Path(path).resolve()
-            if p.suffix.lower() == '.ncm' and p not in files.values():
-                idx = tree.insert('', 'end', values=(p.name, '等待转换', ''))
-                files[idx] = p
-    ttk.Button(toolbar, text='添加 NCM 文件', command=lambda: add(filedialog.askopenfilenames(filetypes=[('NCM 音乐','*.ncm')]))).pack(side='left', padx=(0,8))
-    def add_folder():
-        folder = filedialog.askdirectory()
-        if folder: add(sorted(Path(folder).rglob('*.[nN][cC][mM]')))
-    ttk.Button(toolbar, text='添加文件夹', command=add_folder).pack(side='left', padx=(0,8))
-    def clear():
-        if not busy:
-            for key in files: tree.delete(key)
-            files.clear()
-    ttk.Button(toolbar, text='清空列表', command=clear).pack(side='left')
-    area = ttk.Frame(outer); area.pack(fill='both', expand=True)
-    tree = ttk.Treeview(area, columns=('name','status','detail'), show='headings')
-    for k,t,w in [('name','文件',360),('status','状态',120),('detail','结果 / 提示',380)]:
-        tree.heading(k,text=t); tree.column(k,width=w)
-    scroll = ttk.Scrollbar(area, orient='vertical', command=tree.yview); tree.configure(yscrollcommand=scroll.set)
-    scroll.pack(side='right', fill='y'); tree.pack(fill='both', expand=True)
-    settings = ttk.LabelFrame(outer,text='转换设置',padding=12); settings.pack(fill='x',pady=12)
-    fmt=tk.StringVar(value='WAV'); bit=tk.StringVar(value='320'); rate=tk.StringVar(value='与源一致'); depth=tk.StringVar(value='24')
-    controls=[]
-    for col,label,var,values in [(0,'输出格式',fmt,FORMATS),(2,'MP3/M4A 码率 kbps',bit,('32','64','96','128','192','256','320')),(4,'采样率 Hz',rate,RATE_VALUES),(6,'WAV/AIFF 位深',depth,('16','24','32'))]:
-        ttk.Label(settings,text=label).grid(row=0,column=col,sticky='w',padx=(0,5))
-        widget=ttk.Combobox(settings,textvariable=var,values=values,state='readonly',width=12)
-        widget.grid(row=0,column=col+1,padx=(0,10)); controls.append(widget)
-    output=tk.StringVar(value=str(DEFAULT_OUTPUT))
-    line=ttk.Frame(outer); line.pack(fill='x')
-    ttk.Label(line,text='保存到：').pack(side='left')
-    entry=ttk.Entry(line,textvariable=output); entry.pack(side='left',fill='x',expand=True,padx=6)
-    def choose_output():
-        if busy:return
-        d=filedialog.askdirectory()
-        if d:output.set(d)
-    ttk.Button(line,text='选择目录',command=choose_output).pack(side='left')
-    def open_output():
-        path = Path(output.get()).expanduser()
-        if not path.is_dir():
-            return
+def export_downloaded_track(track, outdir, staging, fmt, bitrate, rate, depth, quality, progress):
+    from media_sources import public_url
+    info = track.info
+    embedded = read_tags(track.path)
+    purchased = info.get('source_access') == '下载链接提供的文件'
+    title = (embedded[0][0] if purchased and embedded[0] else None) or info.get('track') or info.get('title') or info.get('fallback_title') or '音频'
+    artists = (embedded[1] if purchased else None) or info.get('artists') or [info.get('artist') or info.get('uploader') or '']
+    if isinstance(artists, str): artists = [artists]
+    artists = [str(x) for x in artists if x]
+    if info.get('platform') == 'Mixcloud' and info.get('uploader'):
+        artists = [info['uploader']]
+    album = (embedded[2][0] if purchased and embedded[2] else None) or info.get('album') or ''
+    cover = embedded[3][0] if embedded[3] else None
+    if track.cover:
+        cover = track.cover.read_bytes()
+    mime = None
+    cover_warning = None
+    if cover:
         try:
-            if ON_MAC:
-                subprocess.Popen(['/usr/bin/open', str(path.resolve())])
-            else:
-                os.startfile(path)
-        except OSError as error:
-            messagebox.showerror('打开目录', str(error))
-    ttk.Button(line, text='打开目录', command=open_output).pack(side='left', padx=(8, 0))
-    note=tk.StringVar()
-    def update_note(*_):
-        notes = {
-            '原格式': '直接提取原音频，保留源采样率和编码。',
-            'WAV': 'PCM 音频。给 DJ 设备使用时可选 16 位 / 44100 Hz。',
-            'FLAC': '无损压缩。',
-            'OGG': 'Vorbis 有损压缩，使用品质 6。',
-            'MP3': 'MP3 有损压缩。',
-            'M4A': 'AAC 有损压缩。',
-            'AIFF': 'PCM 音频。',
-        }
-        note.set(notes[fmt.get()])
-        controls[1].configure(state='readonly' if fmt.get() in ('MP3','M4A') else 'disabled')
-        controls[2].configure(state='disabled' if fmt.get()=='原格式' else 'readonly')
-        controls[3].configure(state='readonly' if fmt.get() in ('WAV','AIFF') else 'disabled')
-    fmt.trace_add('write',update_note); update_note()
-    ttk.Label(outer,textvariable=note,wraplength=970).pack(anchor='w',pady=(9,0))
-    ttk.Label(outer,text='封面和歌曲信息直接写入音频。不同播放器对 WAV、OGG 和 AIFF 封面的显示支持不同。',wraplength=970).pack(anchor='w',pady=4)
-    bottom=ttk.Frame(outer); bottom.pack(fill='x',pady=(8,0))
-    status=tk.StringVar(value='请添加文件。')
-    ttk.Label(bottom,textvariable=status).pack(side='left')
-    progress=ttk.Progressbar(outer); progress.pack(fill='x',pady=(10,0))
-    def start():
-        nonlocal busy
-        if busy or not files:return
-        if not output.get().strip():messagebox.showerror('保存目录','请选择输出目录');return
-        selected_format=fmt.get(); selected_bit=int(bit.get()); selected_rate=0 if rate.get()=='与源一致' else int(rate.get()); selected_depth=int(depth.get()); dest=Path(output.get())
-        items=list(files.items()); busy=True; stop.clear(); start_button.configure(state='disabled'); entry.configure(state='disabled')
-        for c in controls:c.configure(state='disabled')
-        progress.configure(maximum=len(items),value=0)
-        def work():
-            good=bad=0
-            for idx,path in items:
-                if stop.is_set():break
-                events.put(('working',idx))
+            cover, mime = normalize_cover(cover)
+        except (OSError, ValueError) as error:
+            cover = None
+            cover_warning = '平台封面无法解析，音频和其他歌曲信息已保留'
+    extra = read_extra(track.path)
+    genres = info.get('genres') or ([info['genre']] if info.get('genre') else [])
+    if not genres and info.get('platform') in ('Bandcamp', 'Mixcloud'):
+        genres = info.get('tags') or []
+    if isinstance(genres, str): genres = [genres]
+    for key, value in [('tracknumber', info.get('track_number')), ('genre', ', '.join(str(x) for x in genres)),
+                       ('label', info.get('label') or info.get('publisher'))]:
+        if isinstance(value, (str, int, float)) and str(value) and not (purchased and extra.get(key)):
+            extra[key] = str(value)
+    metadata = dict(title=str(title), artists=artists, album=str(album), cover=cover, mime=mime,
+                    extra=extra, acodec=info.get('acodec'))
+    if progress: progress('正在转换：' + str(title))
+    result = convert(track.path, staging, fmt, bitrate, rate, depth, metadata=metadata)
+    source = {k: info.get(k) for k in ('platform', 'source_access', 'format_id', 'format', 'acodec', 'abr', 'asr', 'audio_channels', 'duration')}
+    source.update(title=title, artists=artists, album=album, **extra,
+                  webpage_url=public_url(info.get('webpage_url') or ''), requested_quality=quality,
+                  output_format=Path(result['output']).suffix.lstrip('.'))
+    for key in ('tracknumber','genre','label'):
+        source.setdefault(key,'')
+    original = probe_audio(track.path)
+    if original is not None and original.info:
+        source['asr'] = getattr(original.info, 'sample_rate', None) or source['asr']
+        codec = getattr(original.info, 'codec', None) or ''
+        source['source_bits_per_sample'] = (getattr(original.info, 'bits_per_sample', None)
+                                            if isinstance(original,(FLAC,WAVE,AIFF)) or codec.startswith('alac') else None)
+        source['abr'] = (getattr(original.info, 'bitrate', 0) or 0) / 1000 or source['abr']
+        source['duration'] = getattr(original.info, 'length', None) or source['duration']
+        source['acodec'] = getattr(original.info, 'codec', None) or ({FLAC:'flac', MP3:'mp3', OggOpus:'opus', OggVorbis:'vorbis'}.get(type(original))) or source['acodec']
+    output = Path(result['output'])
+    encoded = probe_audio(output)
+    if encoded is not None and encoded.info:
+        output_bits = (getattr(encoded.info,'bits_per_sample',None) if isinstance(encoded,(FLAC,WAVE,AIFF))
+                       or str(getattr(encoded.info,'codec','')).startswith('alac') else None)
+        source.update(output_sample_rate=getattr(encoded.info,'sample_rate',None),
+                      output_bits_per_sample=output_bits,
+                      output_bitrate=getattr(encoded.info,'bitrate',None))
+    sidecars = {'.json': Path(str(output) + '.json')}
+    sidecars['.json'].write_text(json.dumps(source, ensure_ascii=False, indent=2), encoding='utf-8')
+    if cover:
+        cover_suffix = '.cover.png' if mime == 'image/png' else '.cover.jpg'
+        sidecars[cover_suffix] = Path(str(output) + cover_suffix)
+        sidecars[cover_suffix].write_bytes(cover)
+    result['output'] = str(publish_bundle(output, outdir, sidecars).resolve())
+    description = source.get('acodec') or track.path.suffix.lstrip('.')
+    if source.get('abr'): description += f" / {source['abr']:.0f} kbps"
+    if source.get('asr'): description += f" / {source['asr']} Hz"
+    if source.get('source_bits_per_sample'): description += f" / {source['source_bits_per_sample']} bit"
+    result['warnings'].insert(0, str(info.get('source_access') or '') + '：' + description)
+    for warning in info.get('extraction_warnings') or []:
+        if warning not in result['warnings']: result['warnings'].append(warning)
+    if cover_warning: result['warnings'].append(cover_warning)
+    missing = [label for key,label in [('tracknumber','曲目编号'),('genre','流派'),('label','厂牌')] if not extra.get(key)]
+    if missing: result['warnings'].append('平台未提供：'+'、'.join(missing))
+    result['source'] = source
+    return result
+
+
+def export_downloaded_video(track, outdir, staging, quality):
+    from media_sources import public_url
+
+    # Verify that the merged container has a video stream and an audio stream.
+    command = [ffmpeg_path(), '-v', 'error', '-nostdin', '-i', str(track.path),
+               '-map', '0:v:0', '-map', '0:a:0', '-t', '0.1', '-c', 'copy', '-f', 'null', '-']
+    checked = subprocess.run(command, capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if checked.returncode:
+        raise ValueError('下载的视频缺少可读取的画面或音轨')
+    info = track.info
+    title = info.get('title') or info.get('id') or '视频'
+    staging.mkdir(exist_ok=True)
+    output = staging / (safe_name(str(title)) + track.path.suffix.lower())
+    track.path.replace(output)
+    source = {key: info.get(key) for key in ('platform', 'title', 'uploader', 'width', 'height', 'fps',
+                                            'vcodec', 'acodec', 'duration', 'format_id')}
+    source.update(webpage_url=public_url(info.get('webpage_url') or ''), requested_quality=quality,
+                  output_format=output.suffix.lstrip('.'))
+    record = staging / (output.name + '.json')
+    record.write_text(json.dumps(source, ensure_ascii=False, indent=2), encoding='utf-8')
+    sidecars = {'.json': record}
+    if track.cover:
+        try:
+            data, mime = normalize_cover(track.cover.read_bytes())
+            suffix = '.cover.png' if mime == 'image/png' else '.cover.jpg'
+            cover_file = staging / (output.name + suffix)
+            cover_file.write_bytes(data)
+            sidecars[suffix] = cover_file
+        except (OSError, ValueError):
+            pass
+    final = publish_bundle(output, outdir, sidecars)
+    resolution = f"{info['width']} × {info['height']}" if info.get('width') and info.get('height') else ''
+    description = ' · '.join(part for part in (output.suffix[1:].upper(), resolution, info.get('vcodec')) if part)
+    return {'output': str(final.resolve()), 'source': source, 'warnings': [description]}
+
+
+def download_audio(url, outdir, fmt='WAV', bitrate=320, rate=0, depth=24, *, cookies=None,
+                   progress=None, quality='best', proxy=None, cancel=None, allow_playlist=False, media_kind='audio'):
+    """Download a public source and save audio or a complete video."""
+    from media_sources import fetch_tracks, DownloadFailure, DownloadCancelled, clean_error
+    outdir = Path(outdir).expanduser()
+    outdir.mkdir(parents=True, exist_ok=True)
+    results, errors = [], []
+    cancelled = False
+    with tempfile.TemporaryDirectory(prefix='.online-media-', dir=outdir) as tmp:
+        work = Path(tmp)
+        iterator = iter(fetch_tracks(url, work, ffmpeg_path(), RESOURCE_DIR, cookies, progress,
+                                    quality=quality, proxy=proxy, cancel=cancel, allow_playlist=allow_playlist,
+                                    media_kind=media_kind))
+        try:
+            for track in iterator:
+                if isinstance(track, DownloadFailure):
+                    errors.append(track.title + '：' + track.message)
+                    continue
                 try:
-                    result=convert(path,dest,selected_format,selected_bit,selected_rate,selected_depth)
-                    events.put(('ok',idx,result));good+=1
-                except Exception as e:
-                    events.put(('error',idx,str(e)));bad+=1
-            events.put(('done',good,bad))
-        threading.Thread(target=work,daemon=True).start()
-    start_button=ttk.Button(bottom,text='开始转换',command=start);start_button.pack(side='right')
-    ttk.Button(bottom,text='完成当前文件后停止',command=stop.set).pack(side='right',padx=10)
-    def show_licenses():
-        dialog = tk.Toplevel(root)
-        dialog.title('开源许可')
-        dialog.geometry('760x540')
-        contents = tk.Text(dialog, wrap='word', padx=15, pady=12)
-        scrollbar = ttk.Scrollbar(dialog, command=contents.yview)
-        contents.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side='right', fill='y')
-        contents.pack(fill='both', expand=True)
-        for name in ('THIRD_PARTY_NOTICES.txt', 'LICENSE'):
-            path = RESOURCE_DIR / name
-            if path.is_file():
-                contents.insert('end', path.read_text(encoding='utf-8') + '\n\n')
-        for path in sorted((RESOURCE_DIR / 'licenses').glob('*.txt')):
-            contents.insert('end', f'\n{path.stem}\n\n' + path.read_text(encoding='utf-8', errors='replace'))
-        contents.configure(state='disabled')
-    ttk.Button(bottom, text='开源许可', command=show_licenses).pack(side='right')
-    def poll():
-        nonlocal busy
-        while not events.empty():
-            event=events.get();kind=event[0]
-            if kind=='working':tree.set(event[1],'status','正在转换');status.set('正在转换：'+files[event[1]].name)
-            elif kind in ('ok','error'):
-                tree.set(event[1],'status','完成' if kind=='ok' else '失败')
-                detail=('；'.join(event[2]['warnings']) or '封面和歌曲信息回读通过') if kind=='ok' else event[2]
-                tree.set(event[1],'detail',detail);progress['value'] += 1
-            elif kind=='done':
-                busy=False;start_button.configure(state='normal');entry.configure(state='normal');controls[0].configure(state='readonly');update_note()
-                status.set(f'成功 {event[1]} 首，失败 {event[2]} 首。'+(' 已停止。' if stop.is_set() else ''))
-        root.after(150,poll)
-    def close():
-        if busy:
-            messagebox.showinfo('正在转换','请先停止转换，并等待当前文件完成。');return
-        root.destroy()
-    root.protocol('WM_DELETE_WINDOW',close)
-    poll();root.mainloop()
+                    if media_kind == 'video':
+                        result = export_downloaded_video(track, outdir, work / 'converted', quality)
+                    else:
+                        result = export_downloaded_track(track, outdir, work / 'converted', fmt, bitrate, rate, depth, quality, progress)
+                    results.append(result)
+                except Exception as error:
+                    errors.append(clean_error(error))
+                if cancel is not None and cancel.is_set():
+                    cancelled = True
+                    break
+        except Exception as error:
+            if isinstance(error, DownloadCancelled) or (cancel is not None and cancel.is_set()):
+                cancelled = True
+            else:
+                errors.append(clean_error(error))
+        finally:
+            if hasattr(iterator, 'close'): iterator.close()
+    if not results:
+        if cancelled: raise DownloadCancelled('已停止')
+        raise ValueError('；'.join(errors) or '未找到可提取的媒体')
+    warnings = results[0]['warnings'] + ([f'已保存 {len(results)} 个文件'] if len(results) > 1 else [])
+    if errors: warnings.append(f'另有 {len(errors)} 项失败：' + errors[0])
+    if cancelled: warnings.append('已停止，已完成的文件已保留')
+    return {'output': results[0]['output'], 'outputs': [r['output'] for r in results],
+            'warnings': warnings, 'tracks': results, 'errors': errors, 'partial': bool(errors), 'cancelled': cancelled}
+
+
+def download_soundcloud(*args, **kwargs):
+    return download_audio(*args, **kwargs)
+
+
+def gui():
+    from desktop_app import run
+    run()
+
 
 def main():
-    parser=argparse.ArgumentParser(description='NCM 本地转换，保留标题、艺术家、专辑和封面')
-    parser.add_argument('inputs',nargs='*',type=Path)
-    parser.add_argument('-o','--output',type=Path,default=DEFAULT_OUTPUT)
-    parser.add_argument('-f','--format',choices=FORMATS,default='WAV')
-    parser.add_argument('--bitrate',type=int,choices=(32,64,96,128,192,256,320),default=320)
-    parser.add_argument('--rate',type=int,choices=(0,8000,11025,12000,16000,22050,24000,32000,44100,48000,88200,96000),default=0)
-    parser.add_argument('--depth',type=int,choices=(16,24,32),default=24)
-    args=parser.parse_args()
-    if not args.inputs:gui();return 0
-    inputs=[]
-    for p in args.inputs:
-        p = p.expanduser()
-        inputs.extend(sorted(p.rglob('*.ncm')) if p.is_dir() else [p])
-    inputs=list(dict.fromkeys(p.resolve() for p in inputs));errors=0
-    if not inputs: print('没有找到 NCM 文件');return 1
-    for p in inputs:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
+    parser = argparse.ArgumentParser(description=f'{APP_NAME} · 链接提取与本地转换')
+    parser.add_argument('--version', action='version', version=f'%(prog)s {APP_VERSION}')
+    parser.add_argument('inputs', nargs='*')
+    parser.add_argument('-o', '--output', type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument('-f', '--format', choices=FORMATS, default='WAV')
+    parser.add_argument('--bitrate', type=int, choices=(32,64,96,128,192,256,320), default=320)
+    parser.add_argument('--rate', type=int, choices=(0,8000,11025,12000,16000,22050,24000,32000,44100,48000,88200,96000), default=0)
+    parser.add_argument('--depth', type=int, choices=(16,24,32), default=24)
+    parser.add_argument('--cookies', type=Path, help='可选：Netscape 格式 cookies.txt')
+    parser.add_argument('--qq-keys', type=Path, help='可选：QQ 音乐每文件 EKey / 原始密钥 JSON')
+    parser.add_argument('--quality', default='best', help='下载音源：best（默认）、lossless、320/256/192/128/96/64，或 format:平台格式ID')
+    parser.add_argument('--proxy', help='代理 URL；传入空字符串表示直连，省略时使用系统设置')
+    parser.add_argument('--list-formats', action='store_true', help='查看网络链接的实际音源规格，不下载音频')
+    parser.add_argument('--video', action='store_true', help='保存 YouTube 视频及音轨，--quality 设置画面高度上限')
+    parser.add_argument('--youtube-playlist', action='store_true', help='显式展开 YouTube 普通播放列表')
+    parser.add_argument('--report-json', type=Path, help='将转换结果写入 JSON')
+    parser.add_argument('--diagnostics-json', type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.diagnostics_json:
+        from importlib.metadata import version
+        from media_sources import build_options
+        from browser_session import find_browser
+        try: browser_available = find_browser().is_file()
+        except ValueError: browser_available = False
+        with tempfile.TemporaryDirectory() as tmp:
+            options = build_options(Path(tmp), ffmpeg_path(), RESOURCE_DIR)
+        diagnostics = {'name': APP_NAME, 'version': APP_VERSION, 'ffmpeg': ffmpeg_path(),
+                       'yt_dlp': version('yt-dlp'), 'ejs': version('yt-dlp-ejs'),
+                       'js_runtimes': options.get('js_runtimes'),
+                       'ejs_scripts': len(list((RESOURCE_DIR / 'yt_dlp_ejs').rglob('*.js'))),
+                       'browser_verification_available':browser_available,
+                       'qq_decoder_version':version('libtakiyasha')}
+        args.diagnostics_json.write_text(json.dumps(diagnostics, indent=2), encoding='utf-8')
+        return 0
+    if not args.inputs:
+        gui(); return 0
+    inputs = []
+    for value in args.inputs:
+        if value.startswith(('http://', 'https://')):
+            inputs.append(value)
+        else:
+            path = Path(value).expanduser()
+            inputs.extend(sorted(p for p in path.rglob('*') if p.is_file() and p.suffix.lower() in INPUT_SUFFIXES)
+                          if path.is_dir() else [path])
+    inputs = list(dict.fromkeys(inputs))
+    errors = 0; report = []
+    if not inputs:
+        print('没有找到支持的音频文件'); return 1
+    from media_sources import clean_error, public_url
+    for source in inputs:
         try:
-            r=convert(p,args.output,args.format,args.bitrate,args.rate,args.depth)
-            print('完成:',r['output'], '; '.join(r['warnings']))
-        except Exception as e: print('失败:',p,str(e));errors+=1
+            if isinstance(source, str):
+                if args.list_formats:
+                    from media_sources import inspect_source
+                    with tempfile.TemporaryDirectory(prefix='audio-formats-') as tmp:
+                        result = inspect_source(source,Path(tmp),ffmpeg_path(),RESOURCE_DIR,cookies=args.cookies,proxy=args.proxy,
+                                                allow_playlist=args.youtube_playlist,media_kind='video' if args.video else 'audio')
+                    report.append({'input':public_url(source),'ok':True,**result})
+                    print(json.dumps(result,ensure_ascii=False,indent=2))
+                    continue
+                result = download_audio(source, args.output, args.format, args.bitrate, args.rate, args.depth,
+                                        cookies=args.cookies,quality=args.quality,proxy=args.proxy,allow_playlist=args.youtube_playlist,
+                                        media_kind='video' if args.video else 'audio')
+            else:
+                if args.list_formats: raise ValueError('查看音源规格需要网络链接')
+                result = convert(source, args.output, args.format, args.bitrate, args.rate, args.depth,qq_keys=args.qq_keys)
+            ok = not (result.get('partial') or result.get('cancelled'))
+            if not ok: errors += 1
+            report.append({'input': public_url(source) if isinstance(source,str) else str(source), 'ok': ok, **result})
+            print('完成:', result['output'], '; '.join(result['warnings']))
+        except Exception as error:
+            message = clean_error(error)
+            report.append({'input': public_url(source) if isinstance(source,str) else str(source), 'ok': False, 'error': message})
+            print('失败:', message); errors += 1
+    if args.report_json:
+        args.report_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     return 1 if errors else 0
 
-if __name__=='__main__':
+
+if __name__ == '__main__':
     raise SystemExit(main())
