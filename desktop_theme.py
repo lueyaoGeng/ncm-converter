@@ -71,7 +71,7 @@ QLineEdit, QComboBox, QPlainTextEdit {{
     selection-background-color: #3c573e; selection-color: #fcfff7;
 }}
 QLineEdit {{ padding: 7px 11px; min-height: 21px; }}
-QLineEdit#url {{ font-size: 16px; padding: 10px 13px; placeholder-text-color: #a6b1a5; }}
+QPlainTextEdit#url {{ font-size: 15px; padding: 8px 10px; placeholder-text-color: #a6b1a5; }}
 QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {{ border-color: #afd38f; }}
 QLineEdit:disabled, QComboBox:disabled {{ color: #9ca79a; border-color: #334035; background: #1a211b; }}
 QComboBox {{ padding: 6px 27px 6px 11px; min-height: 20px; }}

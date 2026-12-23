@@ -32,7 +32,8 @@ from mutagen.id3 import TIT2, TPE1, TALB, APIC, TRCK, TCON, TPUB
 from qq_audio import QQ_SUFFIXES, is_qq_file
 
 APP_NAME = 'DJ工作台'
-APP_VERSION = '1.2.0'
+APP_VERSION = '1.3.0'
+SOURCE_TAG = '----:com.apple.iTunes:DJWORKBENCH_SOURCE'
 FORMATS = ('WAV', 'FLAC', 'MP3', 'OGG', 'M4A', 'AIFF', 'OPUS', '原格式')
 VIDEO_CONTAINERS = {'.webm', '.mp4', '.mov', '.mkv', '.avi', '.m4v'}
 INPUT_SUFFIXES = {'.ncm', '.mp3', '.flac', '.wav', '.aiff', '.aif', '.ogg', '.opus', '.m4a', '.aac'} | VIDEO_CONTAINERS
@@ -377,7 +378,13 @@ def convert(source, outdir, fmt='WAV', bitrate=320, rate=0, depth=24, *, metadat
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 )
 
-            proc = encode(encoders[fmt])
+            # Remux downloaded AAC at the default settings to avoid a lossy second pass.
+            codec = str((metadata or {}).get('acodec') or '').lower()
+            copy_aac = (metadata is not None and fmt == 'M4A' and not rate and bitrate == 320
+                        and codec.startswith(('aac', 'mp4a.40.')))
+            proc = encode(['-c:a', 'copy'] if copy_aac else encoders[fmt])
+            if copy_aac and proc.returncode:
+                proc = encode(encoders[fmt])
             if fmt == 'OPUS' and proc.returncode:
                 # libopus caps bitrate by the number of channels in the input.
                 limit = re.search(rb'\[libopus [^\]]+\] The bit rate \d+ bps is unsupported\. '
@@ -418,18 +425,44 @@ def convert(source, outdir, fmt='WAV', bitrate=320, rate=0, depth=24, *, metadat
                 count += 1
         return {'output': str(target.resolve()), 'warnings': warnings}
 
+def embed_m4a_source(path, source):
+    """Keep the full sanitized extraction record and searchable player tags together."""
+    tags = MP4(path)
+    record = json.dumps(source, ensure_ascii=False).encode('utf-8')
+    tags[SOURCE_TAG] = [record]
+    if source.get('webpage_url'):
+        tags['\xa9cmt'] = [' · '.join(filter(None, (source.get('platform'), source['webpage_url'])))]
+        tags['----:com.apple.iTunes:SOURCE'] = [source['webpage_url'].encode()]
+    if source.get('album_artist'):
+        tags['aART'] = [str(source['album_artist'])]
+    date = str(source.get('release_date') or source.get('release_year') or '')
+    if re.fullmatch(r'\d{8}', date):
+        date = f'{date[:4]}-{date[4:6]}-{date[6:]}'
+    if date:
+        tags['\xa9day'] = [date]
+    bpm = str(source.get('bpm') or '')
+    if re.fullmatch(r'\d{1,3}(?:\.\d+)?', bpm) and 0 < round(float(bpm)) < 1000:
+        tags['tmpo'] = [round(float(bpm))]
+    for key in ('isrc', 'initialkey'):
+        if source.get(key):
+            tags['----:com.apple.iTunes:' + key.upper()] = [str(source[key]).encode()]
+    tags.save()
+    if MP4(path).get(SOURCE_TAG) != [record]:
+        raise ValueError('来源信息回读失败')
+
+
 def export_downloaded_track(track, outdir, staging, fmt, bitrate, rate, depth, quality, progress):
     from media_sources import public_url
     info = track.info
     embedded = read_tags(track.path)
     purchased = info.get('source_access') == '下载链接提供的文件'
-    title = (embedded[0][0] if purchased and embedded[0] else None) or info.get('track') or info.get('title') or info.get('fallback_title') or '音频'
-    artists = (embedded[1] if purchased else None) or info.get('artists') or [info.get('artist') or info.get('uploader') or '']
+    title = (embedded[0][0] if purchased and embedded[0] else None) or info.get('track') or info.get('title') or next(iter(embedded[0]), '') or info.get('fallback_title') or '音频'
+    artists = (embedded[1] if purchased else None) or info.get('artists') or info.get('artist') or embedded[1] or info.get('uploader') or []
     if isinstance(artists, str): artists = [artists]
     artists = [str(x) for x in artists if x]
     if info.get('platform') == 'Mixcloud' and info.get('uploader'):
         artists = [info['uploader']]
-    album = (embedded[2][0] if purchased and embedded[2] else None) or info.get('album') or ''
+    album = (embedded[2][0] if purchased and embedded[2] else None) or info.get('album') or next(iter(embedded[2]), '')
     cover = embedded[3][0] if embedded[3] else None
     if track.cover:
         cover = track.cover.read_bytes()
@@ -477,13 +510,11 @@ def export_downloaded_track(track, outdir, staging, fmt, bitrate, rate, depth, q
         source.update(output_sample_rate=getattr(encoded.info,'sample_rate',None),
                       output_bits_per_sample=output_bits,
                       output_bitrate=getattr(encoded.info,'bitrate',None))
-    sidecars = {'.json': Path(str(output) + '.json')}
-    sidecars['.json'].write_text(json.dumps(source, ensure_ascii=False, indent=2), encoding='utf-8')
-    if cover:
-        cover_suffix = '.cover.png' if mime == 'image/png' else '.cover.jpg'
-        sidecars[cover_suffix] = Path(str(output) + cover_suffix)
-        sidecars[cover_suffix].write_bytes(cover)
-    result['output'] = str(publish_bundle(output, outdir, sidecars).resolve())
+    if output.suffix.lower() == '.m4a':
+        source.update({k: info[k] for k in ('album_artist', 'release_date', 'release_year', 'upload_date',
+                                             'bpm', 'initialkey', 'isrc') if info.get(k)})
+        embed_m4a_source(output, source)
+    result['output'] = str(publish_bundle(output, outdir, {}).resolve())
     description = source.get('acodec') or track.path.suffix.lstrip('.')
     if source.get('abr'): description += f" / {source['abr']:.0f} kbps"
     if source.get('asr'): description += f" / {source['asr']} Hz"
@@ -534,7 +565,7 @@ def export_downloaded_video(track, outdir, staging, quality):
     return {'output': str(final.resolve()), 'source': source, 'warnings': [description]}
 
 
-def download_audio(url, outdir, fmt='WAV', bitrate=320, rate=0, depth=24, *, cookies=None,
+def download_audio(url, outdir, fmt='M4A', bitrate=320, rate=0, depth=24, *, cookies=None,
                    progress=None, quality='best', proxy=None, cancel=None, allow_playlist=False, media_kind='audio'):
     """Download a public source and save audio or a complete video."""
     from media_sources import fetch_tracks, DownloadFailure, DownloadCancelled, clean_error
@@ -597,7 +628,7 @@ def main():
     parser.add_argument('--version', action='version', version=f'%(prog)s {APP_VERSION}')
     parser.add_argument('inputs', nargs='*')
     parser.add_argument('-o', '--output', type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument('-f', '--format', choices=FORMATS, default='WAV')
+    parser.add_argument('-f', '--format', choices=FORMATS, help='默认链接用 M4A，本地转换用 WAV')
     parser.add_argument('--bitrate', type=int, choices=(32,64,96,128,192,256,320), default=320)
     parser.add_argument('--rate', type=int, choices=(0,8000,11025,12000,16000,22050,24000,32000,44100,48000,88200,96000), default=0)
     parser.add_argument('--depth', type=int, choices=(16,24,32), default=24)
@@ -653,12 +684,12 @@ def main():
                     report.append({'input':public_url(source),'ok':True,**result})
                     print(json.dumps(result,ensure_ascii=False,indent=2))
                     continue
-                result = download_audio(source, args.output, args.format, args.bitrate, args.rate, args.depth,
+                result = download_audio(source, args.output, args.format or 'M4A', args.bitrate, args.rate, args.depth,
                                         cookies=args.cookies,quality=args.quality,proxy=args.proxy,allow_playlist=args.youtube_playlist,
                                         media_kind='video' if args.video else 'audio')
             else:
                 if args.list_formats: raise ValueError('查看音源规格需要网络链接')
-                result = convert(source, args.output, args.format, args.bitrate, args.rate, args.depth,qq_keys=args.qq_keys)
+                result = convert(source, args.output, args.format or 'WAV', args.bitrate, args.rate, args.depth,qq_keys=args.qq_keys)
             ok = not (result.get('partial') or result.get('cancelled'))
             if not ok: errors += 1
             report.append({'input': public_url(source) if isinstance(source,str) else str(source), 'ok': ok, **result})

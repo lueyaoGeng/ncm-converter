@@ -45,7 +45,7 @@ class DesktopTests(unittest.TestCase):
     def test_links_are_the_default_and_local_defaults_are_independent(self):
         self.assertEqual(self.window.windowTitle(), 'DJ工作台')
         self.assertIs(self.window.stack.currentWidget(), self.links)
-        self.assertEqual(self.links.format.currentText(), '原格式')
+        self.assertEqual(self.links.format.currentText(), 'M4A')
         self.assertEqual(self.links.audio_quality.currentData(), 'best')
         self.assertNotEqual(self.local.output.text(), self.links.output.text())
         self.assertFalse(self.links.queue_panel.isVisible())
@@ -108,7 +108,7 @@ class DesktopTests(unittest.TestCase):
 
     def test_options_can_apply_a_single_link_audio_format(self):
         self.window.tabs['links'].click()
-        self.links.link.setText('https://youtu.be/fixture')
+        self.links.link.setPlainText('https://youtu.be/fixture')
         data = {'title': 'Fixture', 'formats': [{'format_id': 'aac-192', 'acodec': 'aac', 'abr': 192}]}
         with patch('desktop_app.inspect_source', return_value=data):
             self.links.inspect()
@@ -146,13 +146,43 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.links.tasks[second].state, '等待')
         self.assertEqual(download.call_count, 2)
 
-    def test_link_starts_audio_at_highest_quality_and_preserves_source_encoding(self):
-        self.links.link.setText('youtu.be/fixture?si=share')
+    def test_batch_direct_paste_deduplicates_and_continues_after_failure(self):
+        self.links.link.setPlainText('分享 https://youtu.be/fixture?si=test，https://soundcloud.com/art/song\n'
+                                     'https://youtube.com/watch?v=fixture\nnot a link\nmixcloud.com/art/set/')
+        self.assertIn('重复 1', self.links.link_summary.text())
+        self.assertIn('无法识别 1', self.links.link_summary.text())
+        runs = [{'output': 'first.m4a'}, ValueError('fixture error'), {'output': 'last.m4a'}]
+        with patch('converter.download_audio', side_effect=runs) as download:
+            self.links.primary.click()
+            self.until(lambda: not self.links.busy)
+        self.assertEqual([call.args[0] for call in download.call_args_list], [
+            'https://www.youtube.com/watch?v=fixture', 'https://soundcloud.com/art/song',
+            'https://mixcloud.com/art/set/'])
+        self.assertEqual([t.state for t in self.links.tasks.values()], ['完成', '失败', '完成'])
+
+    def test_batch_append_remove_and_requeue(self):
+        self.links.link.setPlainText('youtu.be/fixture')
+        with patch('desktop_app.QApplication.clipboard') as clipboard:
+            clipboard.return_value.text.return_value = 'youtu.be/two\nyoutu.be/fixture'
+            self.links.paste.click()
+        self.links.enqueue.click()
+        self.assertEqual(len(self.links.tasks), 2)
+        self.links.tree.setCurrentItem(self.links.tree.topLevelItem(0))
+        self.links.remove_button.click()
+        self.assertEqual(len(self.links.tasks), 1)
+        self.links.link.setPlainText('youtu.be/fixture\nyoutu.be/two')
+        self.links.enqueue.click()
+        self.assertEqual(len(self.links.tasks), 2)
+        self.links.clear_button.click()
+        self.assertFalse(self.links.task_by_source)
+
+    def test_link_starts_audio_at_highest_quality_in_m4a(self):
+        self.links.link.setPlainText('youtu.be/fixture?si=share')
         with patch('converter.download_audio', return_value={'output': 'audio.m4a', 'warnings': []}) as download:
             self.links.primary.click()
             self.until(lambda: not self.links.busy)
         self.assertEqual(download.call_args.args[0], 'https://www.youtube.com/watch?v=fixture')
-        self.assertEqual(download.call_args.args[2], '原格式')
+        self.assertEqual(download.call_args.args[2], 'M4A')
         self.assertEqual(download.call_args.kwargs['quality'], 'best')
         self.assertEqual(download.call_args.kwargs['media_kind'], 'audio')
         self.assertNotIn('proxy', download.call_args.kwargs)

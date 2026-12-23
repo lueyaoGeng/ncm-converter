@@ -2,6 +2,7 @@
 """Conversion jobs shared by the desktop front ends."""
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 
 import converter as core
@@ -33,6 +34,31 @@ def link_source(raw, *, expand_playlists=False):
         raw = 'https://' + raw
     playlist = expand_playlists or urlsplit(raw).path == '/playlist'
     return normalize_media_url(raw, allow_playlist=playlist)
+
+
+_MEDIA_LINK = re.compile(
+    r"""(?:https?://|(?<![\w./@-])(?:[\w-]+\.)*(?:soundcloud\.com|mixcloud\.com|"""
+    r"""youtube(?:-nocookie)?\.com|youtu\.be|bandcamp\.com|bcbits\.com)/)"""
+    r"""[^\s<>"，；。、【】《》“”]+""", re.I)
+
+
+def parse_links(text, *, expand_playlists=False):
+    """Extract links in paste order, retaining signed query strings for downloads."""
+    links = []
+    invalid = 0
+    for line in text.splitlines():
+        candidates = _MEDIA_LINK.findall(re.sub(r'[,;](?=https?://)', ' ', line, flags=re.I))
+        if line.strip() and not candidates:
+            invalid += 1
+        for raw in candidates:
+            raw = raw.rstrip(".,;!?'）]}")
+            while raw.endswith(')') and raw.count(')') > raw.count('('):
+                raw = raw[:-1]
+            try:
+                links.append(link_source(raw, expand_playlists=expand_playlists))
+            except ValueError:
+                invalid += 1
+    return links, invalid
 
 
 def readable_error(error):

@@ -117,10 +117,38 @@ class AudioTests(unittest.TestCase):
         output = Path(result['output'])
         self.assertEqual(c.read_extra(output)['tracknumber'], '2')
         self.assertEqual(c.read_extra(output)['label'], 'Label')
-        report = json.loads(Path(str(output)+'.json').read_text(encoding='utf-8'))
+        report = result['tracks'][0]['source']
         self.assertEqual(report['source_access'], '公开播放音源')
         self.assertEqual(report['asr'], 44100)
-        self.assertTrue(Path(str(output)+'.cover.jpg').is_file())
+        self.assertEqual(c.read_tags(output)[3], [self.cover])
+        self.assertEqual(list(output.parent.iterdir()), [output])
+
+    def test_single_m4a_contains_cover_source_and_original_aac(self):
+        audio = self.root / 'original.m4a'
+        self.run_ffmpeg('-i', self.wav, '-c:a', 'aac', audio)
+        art = self.root / 'art.png'
+        Image.new('RGB', (50, 50), 'blue').save(art)
+        info = dict(platform='SoundCloud', title='Track', artist='Artist', album='Album',
+                    genre='House', track_number=3, label='Label', acodec='mp4a.40.2',
+                    release_date='20251231', bpm=128, initialkey='Gm',
+                    webpage_url='https://soundcloud.com/artist/track?token=secret')
+        track = sources.DownloadedTrack(audio, info, art)
+        with patch('media_sources.fetch_tracks', return_value=iter([track])):
+            result = c.download_audio(info['webpage_url'], self.root / 'single')
+        output = Path(result['output'])
+        self.assertEqual(list(output.parent.iterdir()), [output])
+        self.assertEqual(output.suffix, '.m4a')
+        self.assertEqual(c.read_tags(output), (['Track'], ['Artist'], ['Album'], [art.read_bytes()]))
+        self.assertEqual(c.read_extra(output), dict(genre='House', label='Label', tracknumber='3'))
+        tags = c.MP4(output)
+        self.assertEqual(tags['tmpo'], [128])
+        self.assertEqual(tags['\xa9day'], ['2025-12-31'])
+        self.assertEqual(json.loads(tags[c.SOURCE_TAG][0]), result['tracks'][0]['source'])
+        self.assertNotIn(b'secret', output.read_bytes())
+        def packets(path):
+            return subprocess.check_output([c.ffmpeg_path(), '-v', 'error', '-i', str(path), '-map', '0:a:0',
+                                            '-c:a', 'copy', '-f', 'hash', '-hash', 'sha256', '-'])
+        self.assertEqual(packets(audio), packets(output))
 
     def test_download_batch_preserves_completed_tracks_after_error(self):
         track = sources.DownloadedTrack(self.mp3, {'platform':'Bandcamp','title':'Completed'})

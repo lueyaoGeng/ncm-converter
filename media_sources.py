@@ -287,7 +287,8 @@ class MetadataSoundcloudIE(SoundcloudIE):
         result = super()._extract_info_dict(info, *args, **kwargs)
         publisher = info.get('publisher_metadata') or {}
         result.update(label=info.get('label_name') or publisher.get('publisher'),
-                      album=publisher.get('album_title'), track_number=publisher.get('track_number'))
+                      album=publisher.get('album_title'), track_number=publisher.get('track_number'),
+                      bpm=info.get('bpm'), initialkey=info.get('key_signature'), isrc=publisher.get('isrc'))
         return result
 
 

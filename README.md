@@ -1,5 +1,7 @@
 # DJ工作台
 
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
+
 粘贴链接提取音乐和视频。支持 YouTube、SoundCloud、Mixcloud 和 Bandcamp 的音频，以及 YouTube 的有声视频。本地转换可批量处理普通音频、视频音轨、NCM 和受支持的 QQ 音乐文件。
 
 ## 下载
@@ -16,8 +18,8 @@ Windows 直接运行 EXE。Mac 解压后打开 `DJ工作台.app`。在「苹果�
 
 ## 使用
 
-1. 启动会进入「链接提取」。粘贴网址，选择音频或视频，再点「开始提取」。默认取最高可用规格，音频保留原编码。可在「更多选项」切换规格、设置清晰度或更改保存目录。
-2. 点「结果目录」打开成品。音频会保存平台提供的标签和封面，下载来源和实际规格会写入同目录的记录。
+1. 在「链接提取」粘贴一个或多个网址，用换行或空格分隔。点「加入队列」预览，或直接点「开始提取」。重复链接会自动跳过。可在「更多选项」切换规格、设置清晰度或更改保存目录。
+2. 点「结果目录」打开成品。音频默认每首保存一个 M4A，内嵌可获取的封面、曲目标签、来源和提取规格。默认设置下优先直接封装 AAC，其他编码会转成 AAC。需要保留无损音源时请选择「原格式」。
 3. 转换本地文件时切到「本地转换」。拖入文件或文件夹，选择输出格式后开始转换。
 
 提取由本机的 yt-dlp 和 FFmpeg 完成。平台可能要求浏览器验证或限制部分音源。部分 YouTube 和 SoundCloud 单条链接可手动打开 Cobalt 网页备用。Bandcamp 支持公开播放源和有效的免费下载或购买下载链接。
@@ -72,4 +74,6 @@ GitHub Actions 的「Build DJ Workbench for macOS」为两种架构分别构建�
 
 ## 许可
 
-本项目以 [GPL-3.0-or-later](LICENSE) 发布。第三方组件及源码地址见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
+DJ工作台的源代码以 [GNU 通用公共许可证第 3 版或任何后续版本（GPL-3.0-or-later）](LICENSE) 发布。第三方组件各自的许可证与源码地址见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
+
+请仅处理你有权下载、转换和使用的音视频。软件许可证不涵盖提取的音乐、视频或封面。

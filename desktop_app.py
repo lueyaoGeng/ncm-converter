@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 import converter as core
 from desktop_workflow import (
     BITRATES, FILE_PATTERNS, UNFINISHED, Task, apply_result, link_source,
-    process_jobs, readable_error, task_details,
+    parse_links, process_jobs, readable_error, task_details,
 )
 from media_sources import (
     QUALITY_CHOICES, VIDEO_QUALITY_CHOICES, cobalt_link, inspect_source,
@@ -92,13 +92,14 @@ class Workspace(QWidget):
         self.events = Queue()
         self.cancel = threading.Event()
         self.tasks = {}
+        self.task_by_source = {}
         self.items = {}
         self.quality_overrides = {}
         self.next_task_id = 0
         self.input_directory = Path.home() / 'Music' if core.ON_MAC else core.APP_DIR
         self.setAcceptDrops(not online)
         self.form_controls = []
-        self.format = combo(core.FORMATS, '原格式' if online else 'WAV')
+        self.format = combo(core.FORMATS, 'M4A' if online else 'WAV')
         self.format.setAccessibleName('输出格式')
         self.build_settings()
         self.format.currentTextChanged.connect(self.format_changed)
@@ -117,7 +118,7 @@ class Workspace(QWidget):
         self.page.setSpacing(0)
         self.page.setContentsMargins(0, 62, 0, 20)
 
-        heading = label('链接提取' if online else '本地转换', 'hero')
+        heading = self.heading = label('链接提取' if online else '本地转换', 'hero')
         heading.setAlignment(ALIGN.AlignCenter)
         self.page.addWidget(heading)
         hint = label(
@@ -131,6 +132,7 @@ class Workspace(QWidget):
         self.page.addSpacing(7)
         self.page.addWidget(hint)
         self.page.addSpacing(27)
+        self.header_space = self.page.itemAt(self.page.count() - 1).spacerItem()
 
         panel = QFrame()
         panel.setObjectName('composer')
@@ -147,7 +149,14 @@ class Workspace(QWidget):
             directory = button('结果目录', self.open_destination, role='quiet', symbol='folder')
             directory.setToolTip('打开保存目录')
             self.page.addSpacing(6)
-            self.page.addWidget(directory, alignment=ALIGN.AlignRight)
+            summary = QHBoxLayout()
+            self.link_summary = label('', 'muted')
+            summary.addWidget(self.link_summary, 1)
+            summary.addWidget(directory)
+            self.page.addLayout(summary)
+            self.link.textChanged.connect(self.preview_links)
+            self.playlists.toggled.connect(self.preview_links)
+            self.preview_links()
 
         self.build_queue()
         self.update_controls()
@@ -163,20 +172,25 @@ class Workspace(QWidget):
     def build_link_form(self, composer):
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.link = QLineEdit()
+        self.link = QPlainTextEdit()
         self.link.setObjectName('url')
         self.link.setAccessibleName('媒体链接')
-        self.link.setPlaceholderText('在此粘贴媒体链接')
-        self.link.setMinimumHeight(53)
-        self.link.returnPressed.connect(self.start)
+        self.link.setPlaceholderText('粘贴一个或多个链接，可用换行或空格分隔')
+        self.link.setFixedHeight(94)
+        self.link.setTabChangesFocus(True)
+        self.link.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        QShortcut(QKeySequence('Ctrl+Return'), self.link, activated=self.start)
         self.paste = button('粘贴', self.paste_links)
-        self.paste.setMinimumHeight(53)
+        self.enqueue = button('加入队列', self.queue_links)
+        actions = QVBoxLayout()
+        actions.addWidget(self.paste)
+        actions.addWidget(self.enqueue)
         self.primary = button('开始提取', self.start, role='primary', symbol='download')
-        self.primary.setMinimumHeight(53)
+        self.start_key = '⌘+Return' if core.ON_MAC else 'Ctrl+Enter'
+        self.primary.setToolTip(f'提取输入框和队列中的待处理链接 ({self.start_key})')
         self.primary.setObjectName('startOnline')
         row.addWidget(self.link, 1)
-        row.addWidget(self.paste)
-        row.addWidget(self.primary)
+        row.addLayout(actions)
         composer.addLayout(row)
 
         choices = QHBoxLayout()
@@ -195,8 +209,9 @@ class Workspace(QWidget):
         choices.addWidget(self.quality_summary)
         choices.addStretch()
         choices.addWidget(button('更多选项', self.show_settings, role='quiet', symbol='sliders'))
+        choices.addWidget(self.primary)
         composer.addLayout(choices)
-        self.form_controls.extend((self.link, self.paste, self.format, self.audio_button, self.video_button))
+        self.form_controls.extend((self.link, self.paste, self.enqueue, self.format, self.audio_button, self.video_button))
 
     def build_file_form(self, composer):
         drop = QFrame()
@@ -352,6 +367,9 @@ class Workspace(QWidget):
         if self.fallback:
             toolbar.addWidget(self.fallback)
         self.retry = button('重试所选', lambda: self.start(selected_only=True), role='quiet')
+        if self.online:
+            self.remove_button = button('移除所选', self.remove_selected, role='quiet')
+            toolbar.addWidget(self.remove_button)
         self.clear_button = button('清空', self.clear, role='quiet')
         toolbar.addWidget(self.retry)
         toolbar.addWidget(self.clear_button)
@@ -366,7 +384,7 @@ class Workspace(QWidget):
         self.tree.itemSelectionChanged.connect(self.update_controls)
         self.tree.itemActivated.connect(self.show_detail)
         queue_layout.addWidget(self.tree, 1)
-        self.page.addSpacing(19)
+        self.page.addSpacing(6 if self.online else 19)
         self.page.addWidget(self.queue_panel, 1)
         self.queue_spacer = self.page.count()
         self.page.addStretch(1)
@@ -402,7 +420,8 @@ class Workspace(QWidget):
         self.queue_panel.setVisible(bool(self.tasks))
         self.page.setStretchFactor(self.queue_panel, 1 if self.tasks else 0)
         self.page.setStretch(self.queue_spacer, 0 if self.tasks else 1)
-        self.page.setContentsMargins(0, 26 if self.tasks else 62, 0, 20)
+        top = (6 if self.online else 26) if self.tasks else 62
+        self.page.setContentsMargins(0, top, 0, 12 if self.online and self.tasks else 20)
         self.count.setText(f'{len(self.tasks)} 项')
         self.retry.setEnabled(bool(self.selected_ids) and not self.busy)
         self.clear_button.setEnabled(bool(self.tasks) and not self.busy)
@@ -415,16 +434,22 @@ class Workspace(QWidget):
         for control in self.form_controls:
             control.setEnabled(not self.busy)
         if self.online:
+            self.heading.setVisible(not self.tasks)
+            self.platforms.setVisible(not self.tasks)
+            self.header_space.changeSize(0, 0 if self.tasks else 27)
+            self.link.setFixedHeight(82 if self.tasks else 94)
+            self.page.invalidate()
+            self.remove_button.setEnabled(bool(self.selected_ids) and not self.busy)
             self.inspect_button.setEnabled(not self.busy and not self.inspecting)
         self.format_changed()
 
     def add(self, source, name):
-        for task_id, task in self.tasks.items():
-            if task.source == source:
-                return task_id
+        if source in self.task_by_source:
+            return self.task_by_source[source]
         self.next_task_id += 1
         task_id = self.next_task_id
         self.tasks[task_id] = Task(source, name)
+        self.task_by_source[source] = task_id
         item = QTreeWidgetItem((name, '等待', ''))
         item.setData(0, DATA_ROLE, task_id)
         item.setToolTip(0, name)
@@ -507,26 +532,64 @@ class Workspace(QWidget):
     def paste_links(self):
         if self.busy:
             return
-        links = [line.strip() for line in QApplication.clipboard().text().splitlines() if line.strip()]
-        if len(links) <= 1:
-            if links:
-                self.link.setText(links[0])
-            self.link.setFocus()
+        text = QApplication.clipboard().text().strip()
+        if text:
+            self.link.appendPlainText(text)
+        self.link.setFocus()
+
+    def input_links(self):
+        return parse_links(self.link.toPlainText(), expand_playlists=self.playlists.isChecked())
+
+    def preview_links(self):
+        links, invalid = self.input_links()
+        if not links and not invalid:
+            self.link_summary.setText(f'支持批量粘贴 · 自动去重 · {self.start_key} 开始提取')
             return
-        original_count = len(self.tasks)
-        invalid = 0
-        for raw in links:
-            try:
-                self.add_link(raw)
-            except ValueError:
-                invalid += 1
+        total = len(set(links))
+        summary = f'识别到 {total} 个链接'
+        if total < len(links):
+            summary += f' · 重复 {len(links) - total} 个'
+        if invalid:
+            summary += f' · 无法识别 {invalid} 项'
+        self.link_summary.setText(summary)
+
+    def queue_links(self):
+        links, invalid = self.input_links()
+        if not links:
+            self.set_status('请粘贴有效的媒体链接。', problem=True)
+            self.link.setFocus()
+            return False
+        before = len(self.tasks)
+        for url in dict.fromkeys(links):
+            if url not in self.task_by_source:
+                self.add(url, f'{platform_for_url(url)}   {public_url(url)}')
+        added = len(self.tasks) - before
+        self.link.clear()
         self.update_controls()
-        self.set_status(f'已加入 {len(self.tasks) - original_count} 个链接' +
-                        (f'，{invalid} 个链接无法识别' if invalid else ''), problem=bool(invalid))
+        summary = f'已加入 {added} 个链接'
+        if len(links) > added:
+            summary += f' · 跳过重复 {len(links) - added} 个'
+        if invalid:
+            summary += f' · 跳过无效输入 {invalid} 项'
+        self.set_status(summary, problem=bool(invalid))
+        return True
+
+    def remove_selected(self):
+        if self.busy:
+            return
+        for task_id in self.selected_ids:
+            item = self.items.pop(task_id)
+            self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(item))
+            source = self.tasks.pop(task_id).source
+            del self.task_by_source[source]
+            self.quality_overrides.pop(source, None)
+        self.update_controls()
+        self.set_status('')
 
     def clear(self):
         if not self.busy:
             self.tasks.clear()
+            self.task_by_source.clear()
             self.items.clear()
             self.quality_overrides.clear()
             self.tree.clear()
@@ -559,7 +622,11 @@ class Workspace(QWidget):
         if self.busy or self.inspecting:
             return
         selected = self.selected_ids
-        raw = self.link.text().strip() or (self.tasks[selected[0]].source if selected else '')
+        links, _ = self.input_links()
+        if len(links) > 1:
+            self.set_status('查看音源时请只输入一个链接，或加入队列后选中一项。', problem=True)
+            return
+        raw = links[0] if links else (self.tasks[selected[0]].source if selected else '')
         if not raw:
             self.set_status('请先粘贴链接或选中一项。', problem=True)
             return
@@ -628,20 +695,13 @@ class Workspace(QWidget):
     def start(self, *, selected_only=False):
         if self.busy:
             return
-        entered = None
-        if self.online and not selected_only and self.link.text().strip():
-            try:
-                entered = self.add_link(self.link.text())
-            except ValueError as error:
-                self.set_status(str(error), problem=True)
-                self.link.setFocus()
+        if self.online and not selected_only and self.link.toPlainText().strip():
+            if not self.queue_links():
                 return
-            self.tree.setCurrentItem(self.items[entered])
-            self.link.clear()
         if selected_only:
             ids = self.selected_ids
         elif self.online:
-            ids = [i for i, task in self.tasks.items() if task.state == '等待' or i == entered]
+            ids = [i for i, task in self.tasks.items() if task.state in ('等待', '已停止')]
         else:
             ids = [i for i, task in self.tasks.items() if task.state in UNFINISHED]
         if not ids:
@@ -720,6 +780,8 @@ class Workspace(QWidget):
             elif kind in ('working', 'progress', 'stopped'):
                 if kind == 'working':
                     self.tasks[task_id].result = None
+                    self.tree.scrollToItem(self.items[task_id])
+                    self.set_status(f'正在处理第 {self.progress.value() + 1} 项，共 {self.progress.maximum()} 项')
                 state = '已停止' if kind == 'stopped' else '处理中'
                 self.update_task(task_id, state, value or '正在准备…')
             elif kind == 'result':
